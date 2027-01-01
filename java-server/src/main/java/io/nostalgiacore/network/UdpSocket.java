@@ -15,6 +15,8 @@ public class UdpSocket {
     private DatagramChannel channel;
     private boolean connected;
     private final int port;
+    /** Reused across reads: a fresh 64 KiB buffer per poll was pure garbage in the idle loop. */
+    private final ByteBuffer readBuffer = ByteBuffer.allocate(65535);
 
     public UdpSocket(String serverIp, int port, boolean listen) throws IOException {
         this.port = port;
@@ -38,14 +40,14 @@ public class UdpSocket {
         if (!connected) {
             return null;
         }
-        ByteBuffer buffer = ByteBuffer.allocate(65535);
-        SocketAddress source = channel.receive(buffer);
+        readBuffer.clear();
+        SocketAddress source = channel.receive(readBuffer);
         if (source == null) {
             return null;
         }
-        buffer.flip();
-        byte[] data = new byte[buffer.remaining()];
-        buffer.get(data);
+        readBuffer.flip();
+        byte[] data = new byte[readBuffer.remaining()];
+        readBuffer.get(data);
         InetSocketAddress inet = (InetSocketAddress) source;
         return new Datagram(data, inet.getAddress().getHostAddress(), inet.getPort());
     }

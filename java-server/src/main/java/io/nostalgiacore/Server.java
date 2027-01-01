@@ -35,7 +35,7 @@ public class Server {
     public static boolean KEEP_CHUNKS_LOADED = true;
 
     /** Port of the version constants from src/config.php. */
-    public static final String MAJOR_VERSION = "1.1.0_01";
+    public static final String MAJOR_VERSION = "1.2.0";
     public static final String CODENAME = "懐かしさ (Nostalgia)";
     public static final String CURRENT_MINECRAFT_VERSION = "v0.8.1 alpha";
 
@@ -165,6 +165,8 @@ public class Server {
     private final Map<Long, EventListener> handlers = new LinkedHashMap<>();
     private final Map<Long, Integer> handlerPriorities = new LinkedHashMap<>();
     private final Map<String, List<Long>> handlerNames = new LinkedHashMap<>();
+    /** Sorted snapshot of {@link #handlerNames}; rebuilt lazily after addHandler(). */
+    private final Map<String, List<Long>> handlerOrderCache = new LinkedHashMap<>();
 
     private final Map<Long, Player> clients = new LinkedHashMap<>();
     private final Map<Long, Integer> pingOffsets = new LinkedHashMap<>();
@@ -437,7 +439,8 @@ public class Server {
     public void trigger(String event, Object data) {
         LinkedHashMap<Long, EventListener> list = events.get(event);
         if (list != null) {
-            for (EventListener listener : new ArrayList<>(list.values())) {
+            // Snapshot so a listener may detach itself without a ConcurrentModificationException.
+            for (EventListener listener : list.values().toArray(new EventListener[0])) {
                 listener.call(data, event);
             }
         } else {
@@ -470,6 +473,7 @@ public class Server {
         handlers.put(hnid, callable);
         handlerPriorities.put(hnid, priority);
         handlerNames.computeIfAbsent(event, e -> new ArrayList<>()).add(hnid);
+        handlerOrderCache.remove(event);
         return hnid;
     }
 
@@ -483,9 +487,13 @@ public class Server {
         List<Long> ids = handlerNames.get(event);
         Object result = null;
         if (ids != null) {
-            List<Long> ordered = new ArrayList<>(ids);
-            ordered.sort((a, b) -> Integer.compare(
-                    handlerPriorities.getOrDefault(b, 5), handlerPriorities.getOrDefault(a, 5)));
+            List<Long> ordered = handlerOrderCache.get(event);
+            if (ordered == null) {
+                ordered = new ArrayList<>(ids);
+                ordered.sort((a, b) -> Integer.compare(
+                        handlerPriorities.getOrDefault(b, 5), handlerPriorities.getOrDefault(a, 5)));
+                handlerOrderCache.put(event, ordered);
+            }
             for (long hnid : ordered) {
                 if (result instanceof Boolean) { // PHP: $result !== false and $result !== true
                     break;
@@ -502,6 +510,11 @@ public class Server {
             trigger(event, data);
         }
         return result;
+    }
+
+    /** True when a legacy handler or listener is attached to the event (used to skip event-data allocation). */
+    public boolean hasListeners(String event) {
+        return handlerNames.containsKey(event) || events.containsKey(event);
     }
 
     private void warnDeprecated(String event, String context) {
@@ -699,18 +712,29 @@ public class Server {
 
         long start = System.nanoTime();
         while (!stop) {
-            int count = 0;
-            int limit = properties.getInt("abort-reading-after-N-packets", 100);
-            RakNetPacket packet = networkInterface.readPacket();
-            while (packet != null && !stop) {
-                packetHandler(packet);
-                if (++count > limit) {
-                    break;
+            boolean idle = true;
+            try {
+                int count = 0;
+                int limit = properties.getInt("abort-reading-after-N-packets", 100);
+                RakNetPacket packet = networkInterface.readPacket();
+                while (packet != null && !stop) {
+                    idle = false;
+                    try {
+                        packetHandler(packet);
+                    } catch (Throwable t) {
+                        // A single malformed or hostile packet must never bring the server down.
+                        Console.error("Error handling packet: " + t);
+                    }
+                    if (++count > limit) {
+                        break;
+                    }
+                    packet = networkInterface.readPacket();
                 }
-                packet = networkInterface.readPacket();
+                tick();
+            } catch (Throwable t) {
+                Console.error("Unhandled error in server loop: " + t);
             }
-            tick();
-            if (packet == null) {
+            if (idle) {
                 try {
                     Thread.sleep(1);
                 } catch (InterruptedException e) {
@@ -819,10 +843,18 @@ public class Server {
             tickCounter++;
 
             for (Player client : List.copyOf(clients.values())) {
-                client.handlePacketQueues();
+                try {
+                    client.handlePacketQueues();
+                } catch (Throwable t) {
+                    Console.error("Player tick failed for " + client.getUsername() + ": " + t);
+                }
             }
             for (Level level : List.copyOf(levelManager.levels.values())) {
-                level.onTick(this, time);
+                try {
+                    level.onTick(this, time);
+                } catch (Throwable t) {
+                    Console.error("Level tick failed for " + level.getName() + ": " + t);
+                }
             }
             runTasks();
         }
@@ -835,12 +867,22 @@ public class Server {
     }
 
     public void packetHandler(RakNetPacket packet) {
-        long cid = clientId(packet.ip, packet.port);
-        Player player = clients.get(cid);
+        // Match the source address against connected clients first: spares two CRC32
+        // computations and string allocations for every incoming datagram.
+        Player player = null;
+        String ip = packet.ip;
+        int port = packet.port;
+        for (Player candidate : clients.values()) {
+            if (candidate.getPort() == port && candidate.getIp().equals(ip)) {
+                player = candidate;
+                break;
+            }
+        }
         if (player != null) {
             player.handleRakNetPacket(packet);
             return;
         }
+        long cid = clientId(ip, port);
         switch (packet.pid()) {
             case RakNetInfo.UNCONNECTED_PING, RakNetInfo.UNCONNECTED_PING_OPEN_CONNECTIONS -> handlePing(packet, cid);
             case RakNetInfo.OPEN_CONNECTION_REQUEST_1 -> handleRequest1(packet);

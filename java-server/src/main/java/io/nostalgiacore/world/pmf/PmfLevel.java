@@ -180,11 +180,20 @@ public class PmfLevel {
     }
 
     public synchronized int[] getBlock(int x, int y, int z) {
+        int packed = getBlockPacked(x, y, z);
+        return new int[]{packed >> 8, packed & 0xFF};
+    }
+
+    /**
+     * Allocation-free variant of {@link #getBlock}: returns {@code (blockId << 8) | meta}.
+     * The random block tick calls this 5120 times per tick, so it must not create garbage.
+     */
+    public synchronized int getBlockPacked(int x, int y, int z) {
         if (x < 0 || x > 255 || z < 0 || z > 255) {
-            return new int[]{95, 0}; // INVISIBLE_BEDROCK
+            return 95 << 8; // INVISIBLE_BEDROCK
         }
         if (y < 0 || y > 127) {
-            return new int[]{0, 0};
+            return 0;
         }
         int cx = x >> 4;
         int cz = z >> 4;
@@ -192,11 +201,11 @@ public class PmfLevel {
         loadChunk(cx, cz);
         int index = getIndex(cx, cz);
         if (index < 0 || index >= chunks.length || chunks[index] == null) {
-            return new int[]{0, 0};
+            return 0;
         }
         byte[] mini = chunks[index][cy];
         if (mini == null) {
-            return new int[]{0, 0};
+            return 0;
         }
         int ax = x & 0xF;
         int ay = y & 0xF;
@@ -205,7 +214,7 @@ public class PmfLevel {
         int mi = (ay >> 1) + 16 + (ax << 5) + (az << 9);
         int m = mini[mi] & 0xFF;
         m = (y & 1) != 0 ? (m >> 4) : (m & 0xF);
-        return new int[]{b, m};
+        return (b << 8) | m;
     }
 
     public synchronized boolean setBlock(int x, int y, int z, int block, int meta) {
@@ -243,7 +252,25 @@ public class PmfLevel {
 
     /** Port of PMFLevel::getBlockID(). */
     public synchronized int getBlockId(int x, int y, int z) {
-        return getBlock(x, y, z)[0];
+        if (x < 0 || x > 255 || z < 0 || z > 255) {
+            return 95; // INVISIBLE_BEDROCK
+        }
+        if (y < 0 || y > 127) {
+            return 0;
+        }
+        int cx = x >> 4;
+        int cz = z >> 4;
+        int cy = y >> 4;
+        loadChunk(cx, cz);
+        int index = getIndex(cx, cz);
+        if (index < 0 || index >= chunks.length || chunks[index] == null) {
+            return 0;
+        }
+        byte[] mini = chunks[index][cy];
+        if (mini == null) {
+            return 0;
+        }
+        return mini[(y & 0xF) + ((x & 0xF) << 5) + ((z & 0xF) << 9)] & 0xFF;
     }
 
     /** Port of PMFLevel::setBlockID(): changes only the block id, metadata is kept. */

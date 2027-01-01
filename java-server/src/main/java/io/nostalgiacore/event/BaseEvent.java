@@ -43,6 +43,25 @@ public abstract class BaseEvent {
         return PRIORITIES.computeIfAbsent(type, t -> new TreeMap<>(java.util.Collections.reverseOrder()));
     }
 
+    /** Same as {@link #getPriorityList} but returns null instead of registering an empty event class. */
+    static TreeMap<Integer, LinkedHashMap<String, EventCallable>> priorityListOrNull(Class<?> type) {
+        return PRIORITIES.get(type);
+    }
+
+    /** True when at least one handler is registered for this event class (fast path for hot events). */
+    public static boolean hasHandlers(Class<?> type) {
+        TreeMap<Integer, LinkedHashMap<String, EventCallable>> priorities = PRIORITIES.get(type);
+        if (priorities == null) {
+            return false;
+        }
+        for (LinkedHashMap<String, EventCallable> list : priorities.values()) {
+            if (!list.isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static LinkedHashMap<String, EventCallable> getHandlerList(Class<?> type) {
         return handlers(type);
     }

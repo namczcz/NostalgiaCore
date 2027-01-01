@@ -145,9 +145,10 @@ public class Level {
                     int y = (int) ((xyz >> 16) & 0x7f);
                     int blockX = (cX << 4) + x;
                     int blockZ = (cZ << 4) + z;
-                    int[] block = getBlock(blockX, y, blockZ);
-                    if (io.nostalgiacore.material.BlockUpdate.isRandomUpdateBlock(block[0])) {
-                        io.nostalgiacore.material.BlockUpdate.onRandomTick(this, blockX, y, blockZ, block[0], block[1]);
+                    int packed = getBlockPacked(blockX, y, blockZ);
+                    int id = packed >> 8;
+                    if (io.nostalgiacore.material.BlockUpdate.isRandomUpdateBlock(id)) {
+                        io.nostalgiacore.material.BlockUpdate.onRandomTick(this, blockX, y, blockZ, id, packed & 0xFF);
                     }
                 }
             }
@@ -266,8 +267,13 @@ public class Level {
         return pmf.getBlock(x, y, z);
     }
 
+    /** Allocation-free block query: {@code (id << 8) | meta}. */
+    public int getBlockPacked(int x, int y, int z) {
+        return pmf.getBlockPacked(x, y, z);
+    }
+
     public int getBlockId(int x, int y, int z) {
-        return pmf.getBlock(x, y, z)[0];
+        return pmf.getBlockId(x, y, z);
     }
 
     public boolean setBlock(int x, int y, int z, int id, int meta) {
@@ -303,13 +309,13 @@ public class Level {
             List<int[]> updates = new ArrayList<>(queuedBlockUpdates.values());
             for (Player player : List.copyOf(players)) {
                 for (int[] update : updates) {
-                    int[] idm = getBlock(update[0], update[1], update[2]);
+                    int packed = getBlockPacked(update[0], update[1], update[2]);
                     Packets.UpdateBlockPacket pk = new Packets.UpdateBlockPacket();
                     pk.x = update[0];
                     pk.y = update[1];
                     pk.z = update[2];
-                    pk.block = idm[0];
-                    pk.meta = idm[1];
+                    pk.block = packed >> 8;
+                    pk.meta = packed & 0xFF;
                     player.dataPacket(pk);
                 }
             }
@@ -411,8 +417,10 @@ public class Level {
     }
 
     public void removeEntity(Entity entity) {
-        entities.remove(entity.eid);
+        // Unindex while the entity is still in the map, otherwise unindexEntity() has to
+        // fall back to scanning every chunk's set.
         unindexEntity(entity.eid);
+        entities.remove(entity.eid);
         if (!entity.isPlayer()) {
             Packets.RemoveEntityPacket pk = new Packets.RemoveEntityPacket();
             pk.eid = entity.eid;
@@ -967,8 +975,8 @@ public class Level {
         for (int x = minX; x < maxX; x++) {
             for (int y = minY - 1; y < maxY; y++) {
                 for (int z = minZ; z < maxZ; z++) {
-                    int[] block = getBlock(x, y, z);
-                    if (block[0] <= 0 || !isSolidBlock(block[0])) {
+                    int id = getBlockPacked(x, y, z) >> 8;
+                    if (id <= 0 || !isSolidBlock(id)) {
                         continue;
                     }
                     cubes.add(new Aabb(x, y, z, x + 1, y + 1, z + 1));

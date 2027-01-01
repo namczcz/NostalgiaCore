@@ -658,12 +658,12 @@ public class Player {
             List<Integer> sorted = new ArrayList<>(ackQueue);
             sorted.sort(Collections.reverseOrder());
             int safeCount = Math.max(1, (mtu - 1) / 4);
-            int packetCount = sorted.size() / safeCount + 1;
-            for (int p = 0; p < packetCount; p++) {
+            int total = sorted.size();
+            for (int off = 0; off < total; off += safeCount) {
                 RakNetPacket ack = new RakNetPacket(RakNetInfo.ACK);
                 ack.packets = new ArrayList<>();
-                for (int c = 0; c < safeCount && !sorted.isEmpty(); c++) {
-                    ack.packets.add(sorted.remove(0));
+                for (int c = off; c < off + safeCount && c < total; c++) {
+                    ack.packets.add(sorted.get(c));
                 }
                 if (!ack.packets.isEmpty()) {
                     send(ack);
@@ -689,8 +689,14 @@ public class Player {
                             }
                             received.add(idx);
                         }
-                        p.decode();
-                        handleDataPacket(p);
+                        try {
+                            p.decode();
+                            handleDataPacket(p);
+                        } catch (RuntimeException e) {
+                            // A malformed packet from one client must not take the whole tick down.
+                            Console.warn("Failed to handle packet 0x" + Integer.toHexString(p.pid())
+                                    + " from " + username + ": " + e);
+                        }
                     }
                 }
             }
@@ -745,7 +751,8 @@ public class Player {
         if (!connected) {
             return null;
         }
-        if (EventHandler.callEvent(new DataPacketSendEvent(this, packet)) == BaseEvent.DENY) {
+        if (BaseEvent.hasHandlers(DataPacketSendEvent.class)
+                && EventHandler.callEvent(new DataPacketSendEvent(this, packet)) == BaseEvent.DENY) {
             return null;
         }
         packet.encode();
@@ -787,7 +794,8 @@ public class Player {
         if (!connected) {
             return null;
         }
-        if (EventHandler.callEvent(new DataPacketSendEvent(this, packet)) == BaseEvent.DENY) {
+        if (BaseEvent.hasHandlers(DataPacketSendEvent.class)
+                && EventHandler.callEvent(new DataPacketSendEvent(this, packet)) == BaseEvent.DENY) {
             return List.of();
         }
         packet.encode();
@@ -847,7 +855,8 @@ public class Player {
         if (!connected) {
             return;
         }
-        if (EventHandler.callEvent(new DataPacketReceiveEvent(this, packet)) == BaseEvent.DENY) {
+        if (BaseEvent.hasHandlers(DataPacketReceiveEvent.class)
+                && EventHandler.callEvent(new DataPacketReceiveEvent(this, packet)) == BaseEvent.DENY) {
             return;
         }
         switch (packet.pid()) {

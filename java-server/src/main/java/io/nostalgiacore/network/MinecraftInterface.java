@@ -39,7 +39,7 @@ public class MinecraftInterface {
                 return null;
             }
             bandwidth[0] += datagram.data().length;
-            if (server != null) {
+            if (server != null && server.hasListeners("mcinterface.read")) {
                 Map<String, Object> data = new LinkedHashMap<>();
                 data.put("buffer", datagram.data());
                 data.put("source", datagram.ip());
@@ -49,6 +49,10 @@ public class MinecraftInterface {
             return parsePacket(datagram.data(), datagram.ip(), datagram.port());
         } catch (IOException e) {
             Console.error("UDP read failed: " + e.getMessage());
+            return null;
+        } catch (RuntimeException e) {
+            // Truncated / malformed datagrams must not kill the main loop.
+            Console.error("Dropped malformed datagram: " + e);
             return null;
         }
     }
@@ -63,7 +67,8 @@ public class MinecraftInterface {
             if (parser.packet != null) {
                 parser.packet.ip = source;
                 parser.packet.port = port;
-                if (EventHandler.callEvent(new PacketReceiveEvent(parser.packet)) == BaseEvent.DENY) {
+                if (BaseEvent.hasHandlers(PacketReceiveEvent.class)
+                        && EventHandler.callEvent(new PacketReceiveEvent(parser.packet)) == BaseEvent.DENY) {
                     return null;
                 }
                 return parser.packet;
@@ -78,28 +83,33 @@ public class MinecraftInterface {
             packet.ip = source;
             packet.port = port;
             packet.buffer = buffer;
-            RakNetPacket raw = new RakNetPacket(pid);
-            raw.ip = source;
-            raw.port = port;
-            raw.buffer = buffer;
-            if (EventHandler.callEvent(new PacketReceiveEvent(raw)) == BaseEvent.DENY) {
-                return null;
+            if (BaseEvent.hasHandlers(PacketReceiveEvent.class)) {
+                RakNetPacket raw = new RakNetPacket(pid);
+                raw.ip = source;
+                raw.port = port;
+                raw.buffer = buffer;
+                if (EventHandler.callEvent(new PacketReceiveEvent(raw)) == BaseEvent.DENY) {
+                    return null;
+                }
             }
             server.getQueryHandler().handle(packet);
             return null;
         }
         // The original still fires PacketReceiveEvent for every other protocol and drops the
         // data before reaching the RakNet handler.
-        RakNetPacket raw = new RakNetPacket(pid);
-        raw.ip = source;
-        raw.port = port;
-        raw.buffer = buffer;
-        EventHandler.callEvent(new PacketReceiveEvent(raw));
+        if (BaseEvent.hasHandlers(PacketReceiveEvent.class)) {
+            RakNetPacket raw = new RakNetPacket(pid);
+            raw.ip = source;
+            raw.port = port;
+            raw.buffer = buffer;
+            EventHandler.callEvent(new PacketReceiveEvent(raw));
+        }
         return null;
     }
 
     public int writePacket(RakNetPacket packet) {
-        if (EventHandler.callEvent(new PacketSendEvent(packet)) == BaseEvent.DENY) {
+        if (BaseEvent.hasHandlers(PacketSendEvent.class)
+                && EventHandler.callEvent(new PacketSendEvent(packet)) == BaseEvent.DENY) {
             return 0;
         }
         try {

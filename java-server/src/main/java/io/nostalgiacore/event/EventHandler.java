@@ -14,21 +14,24 @@ public final class EventHandler {
      * A forced status stops the remaining priorities, exactly like the PHP original.
      */
     public static int callEvent(BaseEvent event) {
-        for (Map.Entry<Integer, LinkedHashMap<String, EventCallable>> entry
-                : BaseEvent.getPriorityList(event.getClass()).entrySet()) {
-            LinkedHashMap<String, EventCallable> handlerList = entry.getValue();
-            if (handlerList.isEmpty()) {
-                continue;
-            }
-            event.setPrioritySlot(entry.getKey());
-            for (EventCallable handler : handlerList.values()) {
-                handler.call(event);
-            }
-            if (event.isForced()) {
-                if (event instanceof CancellableEvent && event.isCancelled()) {
-                    return BaseEvent.DENY;
+        java.util.TreeMap<Integer, LinkedHashMap<String, EventCallable>> priorities =
+                BaseEvent.priorityListOrNull(event.getClass());
+        if (priorities != null) {
+            for (Map.Entry<Integer, LinkedHashMap<String, EventCallable>> entry : priorities.entrySet()) {
+                LinkedHashMap<String, EventCallable> handlerList = entry.getValue();
+                if (handlerList.isEmpty()) {
+                    continue;
                 }
-                return BaseEvent.ALLOW;
+                event.setPrioritySlot(entry.getKey());
+                for (EventCallable handler : handlerList.values()) {
+                    handler.call(event);
+                }
+                if (event.isForced()) {
+                    if (event instanceof CancellableEvent && event.isCancelled()) {
+                        return BaseEvent.DENY;
+                    }
+                    return BaseEvent.ALLOW;
+                }
             }
         }
 

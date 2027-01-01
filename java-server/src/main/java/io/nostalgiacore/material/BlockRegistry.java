@@ -76,6 +76,8 @@ public final class BlockRegistry {
 
     private static final Map<Integer, Def> BLOCKS = new HashMap<>();
     private static final Map<Integer, ItemDef> ITEMS = new HashMap<>();
+    /** O(1) lookup array for block ids 0..255 (avoids Integer boxing in hot paths like getCubes). */
+    private static final Def[] BLOCK_BY_ID = new Def[256];
 
     /** BlockAPI::$creative, pairs of {id, meta}. */
     public static final int[][] CREATIVE = {
@@ -325,7 +327,11 @@ public final class BlockRegistry {
     }
 
     private static void def(int id, String className, String name, double hardness, double slipperiness, int flags) {
-        BLOCKS.put(id, new Def(id, className, name, hardness, slipperiness, flags));
+        Def def = new Def(id, className, name, hardness, slipperiness, flags);
+        BLOCKS.put(id, def);
+        if (id >= 0 && id < BLOCK_BY_ID.length) {
+            BLOCK_BY_ID[id] = def;
+        }
     }
 
     private static void item(int id, String name, int maxStackSize, int flags, int level, int maxDurability) {
@@ -336,6 +342,9 @@ public final class BlockRegistry {
     }
 
     public static Def getDef(int id) {
+        if (id >= 0 && id < BLOCK_BY_ID.length) {
+            return BLOCK_BY_ID[id];
+        }
         return BLOCKS.get(id);
     }
 
@@ -411,7 +420,7 @@ public final class BlockRegistry {
     }
 
     public static Block get(int id, int meta) {
-        Def def = BLOCKS.get(id);
+        Def def = getDef(id);
         if (def == null) {
             return new Block(id, meta, "Unknown");
         }
