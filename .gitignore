@@ -1,0 +1,32 @@
+players/*
+worlds/*
+plugins/*
+logs/*
+bin/*
+.idea/*
+*.log
+*.pmf
+*.txt
+*.properties
+
+# --- Java port (java-server) ---
+java-server/build/
+java-server/.tmp*/
+java-server/.workbuddy/
+.trae/
+.workbuddy/
+!java-server/src/main/resources/world/temporal_levels.txt
+
+
+############
+## Windows
+############
+
+# Windows image file caches
+Thumbs.db
+
+# Folder config file
+Desktop.ini
+
+# Mac crap
+.DS_Store
