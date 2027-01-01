@@ -13,6 +13,8 @@ import io.nostalgiacore.util.Aabb;
 import io.nostalgiacore.util.Console;
 import io.nostalgiacore.util.Vec3;
 import io.nostalgiacore.util.Yaml;
+import io.nostalgiacore.util.PhpRandom;
+import io.nostalgiacore.world.generator.LevelGenerator;
 import io.nostalgiacore.world.pmf.PmfLevel;
 
 import java.io.IOException;
@@ -51,6 +53,13 @@ public class Level {
 
     private Path worldDir;
     private double nextSave;
+
+    /** On-demand chunk generator; non-null only when the level runs in infinite mode. */
+    private LevelGenerator generator;
+    private boolean infinite;
+
+    /** Radius (in chunks) around players that receives random block ticks in infinite mode. */
+    private static final int RANDOM_TICK_RADIUS = 7;
 
     /**
      * Port of Level::$queuedBlockUpdates: block changes are collected by coordinate
@@ -135,22 +144,50 @@ public class Level {
     /** Port of the random block tick loop at the top of Level::onTick(). */
     private void randomTickBlocks() {
         io.nostalgiacore.util.MtRandom random = io.nostalgiacore.util.MtRandom.global();
-        for (int cX = 0; cX < 16; ++cX) {
-            for (int cZ = 0; cZ < 16; ++cZ) {
-                for (int c = 0; c <= 20; ++c) {
-                    // mt_rand(0, 0xffffffff) >> 2
-                    long xyz = random.genRandInt() >> 2;
-                    int x = (int) (xyz & 0xf);
-                    int z = (int) ((xyz >> 8) & 0xf);
-                    int y = (int) ((xyz >> 16) & 0x7f);
-                    int blockX = (cX << 4) + x;
-                    int blockZ = (cZ << 4) + z;
-                    int packed = getBlockPacked(blockX, y, blockZ);
-                    int id = packed >> 8;
-                    if (io.nostalgiacore.material.BlockUpdate.isRandomUpdateBlock(id)) {
-                        io.nostalgiacore.material.BlockUpdate.onRandomTick(this, blockX, y, blockZ, id, packed & 0xFF);
-                    }
+        if (!infinite) {
+            for (int cX = 0; cX < 16; ++cX) {
+                for (int cZ = 0; cZ < 16; ++cZ) {
+                    randomTickChunk(random, cX, cZ);
                 }
+            }
+            return;
+        }
+        if (players.isEmpty()) {
+            return;
+        }
+        // Infinite world: only tick chunks in a radius around players instead of a fixed grid.
+        java.util.Set<Long> columns = new java.util.HashSet<>();
+        for (Player player : players) {
+            Entity e = player.getEntity();
+            if (e == null) {
+                continue;
+            }
+            int pcx = ((int) Math.floor(e.x)) >> 4;
+            int pcz = ((int) Math.floor(e.z)) >> 4;
+            for (int dx = -RANDOM_TICK_RADIUS; dx <= RANDOM_TICK_RADIUS; dx++) {
+                for (int dz = -RANDOM_TICK_RADIUS; dz <= RANDOM_TICK_RADIUS; dz++) {
+                    columns.add(chunkKey(pcx + dx, pcz + dz));
+                }
+            }
+        }
+        for (long key : columns) {
+            randomTickChunk(random, (int) (key >> 32), (int) key);
+        }
+    }
+
+    private void randomTickChunk(io.nostalgiacore.util.MtRandom random, int cX, int cZ) {
+        for (int c = 0; c <= 20; ++c) {
+            // mt_rand(0, 0xffffffff) >> 2
+            long xyz = random.genRandInt() >> 2;
+            int x = (int) (xyz & 0xf);
+            int z = (int) ((xyz >> 8) & 0xf);
+            int y = (int) ((xyz >> 16) & 0x7f);
+            int blockX = (cX << 4) + x;
+            int blockZ = (cZ << 4) + z;
+            int packed = getBlockPacked(blockX, y, blockZ);
+            int id = packed >> 8;
+            if (io.nostalgiacore.material.BlockUpdate.isRandomUpdateBlock(id)) {
+                io.nostalgiacore.material.BlockUpdate.onRandomTick(this, blockX, y, blockZ, id, packed & 0xFF);
             }
         }
     }
@@ -1123,11 +1160,101 @@ public class Level {
         }
         pmf.time = (int) time;
         pmf.saveAll();
+        if (infinite) {
+            // Reclaim clean chunks that nobody is near; entities and tiles keep their chunk.
+            java.util.Set<Long> keep = new java.util.HashSet<>();
+            int radius = 8;
+            for (Player player : players) {
+                Entity e = player.getEntity();
+                if (e == null) {
+                    continue;
+                }
+                int pcx = ((int) Math.floor(e.x)) >> 4;
+                int pcz = ((int) Math.floor(e.z)) >> 4;
+                for (int dx = -radius; dx <= radius; dx++) {
+                    for (int dz = -radius; dz <= radius; dz++) {
+                        keep.add(chunkKey(pcx + dx, pcz + dz));
+                    }
+                }
+            }
+            for (Entity e : entities.values()) {
+                keep.add(chunkKey(((int) Math.floor(e.x)) >> 4, ((int) Math.floor(e.z)) >> 4));
+            }
+            for (Tile tile : tiles.values()) {
+                keep.add(chunkKey(tile.x >> 4, tile.z >> 4));
+            }
+            pmf.unloadCleanChunks(keep);
+        }
         nextSave = System.currentTimeMillis() / 1000.0 + 45;
     }
 
     public void setWorldDir(Path dir) {
         this.worldDir = dir;
+    }
+
+    public boolean isInfinite() {
+        return infinite;
+    }
+
+    public void setInfinite(boolean infinite) {
+        this.infinite = infinite;
+    }
+
+    /**
+     * Attaches the on-demand generator used for chunks that are not on disk yet.
+     * Passing null keeps the legacy finite-world behaviour (missing chunks stay empty).
+     */
+    public void setGenerator(LevelGenerator generator) {
+        this.generator = generator;
+        if (generator != null) {
+            generator.init(this, new PhpRandom(pmf.seed));
+        }
+    }
+
+    private void ensureChunkTerrain(int chunkX, int chunkZ) {
+        if (pmf.chunkExists(chunkX, chunkZ)) {
+            return;
+        }
+        pmf.beginChunkGeneration(chunkX, chunkZ);
+        generator.generateChunk(chunkX, chunkZ);
+        pmf.markGeneratedDirty(chunkX, chunkZ);
+    }
+
+    /**
+     * Makes sure a chunk (and everything its features can spill into) is generated and
+     * populated. Generation is deterministic per chunk, and features may write across
+     * chunk borders, so first the 3x3 terrain exists, then the 3x3 feature passes run.
+     * Before populating a chunk the terrain of its own 3x3 neighbours is ensured as well,
+     * otherwise a tree near the border would create a partial neighbour chunk that would
+     * later be mistaken for finished terrain.
+     */
+    public void ensureChunkPopulated(int chunkX, int chunkZ) {
+        if (generator == null) {
+            pmf.loadChunk(chunkX, chunkZ);
+            return;
+        }
+        for (int dz = -1; dz <= 1; dz++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                ensureChunkTerrain(chunkX + dx, chunkZ + dz);
+            }
+        }
+        for (int dz = -1; dz <= 1; dz++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                int x = chunkX + dx;
+                int z = chunkZ + dz;
+                if (pmf.isChunkPopulated(x, z)) {
+                    continue;
+                }
+                pmf.markPopulated(x, z);
+                for (int nz = -1; nz <= 1; nz++) {
+                    for (int nx = -1; nx <= 1; nx++) {
+                        ensureChunkTerrain(x + nx, z + nz);
+                    }
+                }
+                generator.populateChunk(x, z);
+                pmf.markGeneratedDirty(x, z);
+            }
+        }
     }
 
     /** Port of the entity/tile restore part of LevelAPI::loadLevel(). */

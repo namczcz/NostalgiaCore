@@ -4,7 +4,6 @@ import io.nostalgiacore.util.Binary;
 import io.nostalgiacore.util.Console;
 
 import java.io.ByteArrayOutputStream;
-import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -12,8 +11,10 @@ import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Map;
-import java.util.TreeMap;
+import java.util.Set;
 import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -22,9 +23,15 @@ import java.util.zip.GZIPOutputStream;
  * Port of src/pmf/PMFLevel.php. Reads/writes the legacy PMF level format:
  * a small big-endian header followed by a 16x16 location table and one gzip
  * file per chunk (<z>.<x>.pmc), each holding concatenated 8 KiB mini-chunks.
+ *
+ * <p>Chunk storage is sparse: the original 16x16 location table is still honoured for
+ * chunks inside the legacy region (0..15 on both axes), while chunks at any other
+ * coordinate are stored in the same chunk directory and read with all sections present.
+ * This is the storage half of infinite worlds; generation lives in {@code Level}.</p>
  */
 public class PmfLevel {
     public static final int EMPTY_MINI_CHUNK_SIZE = 8192;
+    private static final byte[] ZERO_MINI = new byte[EMPTY_MINI_CHUNK_SIZE];
 
     private final Path file;
     private final Path chunkDir;
@@ -39,9 +46,28 @@ public class PmfLevel {
     public int height = 8;
 
     private int[] locationTable;
-    private byte[][][] chunks;
-    private boolean[] loaded;
-    private boolean[][] dirty;
+
+    private static final class ChunkData {
+        /** false = negative cache entry ("no such chunk"), mini/dirty are null. */
+        final boolean present;
+        /** Features of this chunk have been applied (true for anything read from disk). */
+        boolean populated;
+        final byte[][] mini;
+        final boolean[] dirty;
+
+        ChunkData(int height, boolean present, boolean populated) {
+            this.present = present;
+            this.populated = populated;
+            this.mini = present ? new byte[height][] : null;
+            this.dirty = present ? new boolean[height] : null;
+        }
+    }
+
+    /** Blocking time: at most one chunk per call, but cache last chunk for the hot path. */
+    private final Map<Long, ChunkData> chunkMap = new HashMap<>();
+    private ChunkData cache;
+    private int cacheX;
+    private int cacheZ;
 
     private long seedOffset;
     private long timeOffset;
@@ -64,6 +90,10 @@ public class PmfLevel {
             createFlat(file, name, seed);
         }
         return open(file);
+    }
+
+    public static long chunkKey(int x, int z) {
+        return ((long) x << 32) | (z & 0xFFFFFFFFL);
     }
 
     private void parse() throws IOException {
@@ -101,9 +131,6 @@ public class PmfLevel {
 
         int count = width * width;
         locationTable = new int[count];
-        chunks = new byte[count][][];
-        dirty = new boolean[count][];
-        loaded = new boolean[count];
         for (int i = 0; i < count; i++) {
             locationTable[i] = r.getShort();
         }
@@ -114,68 +141,156 @@ public class PmfLevel {
         return (z << 4) + x;
     }
 
+    private boolean isLegacyChunk(int x, int z) {
+        return x >= 0 && x < width && z >= 0 && z < width;
+    }
+
+    private int legacyIndex(int x, int z) {
+        return z * width + x;
+    }
+
     private Path chunkPath(int x, int z) {
         return chunkDir.resolve(z + "." + x + ".pmc");
     }
 
+    private void invalidateCache(int x, int z) {
+        if (cache != null && cacheX == x && cacheZ == z) {
+            cache = null;
+        }
+    }
+
+    private ChunkData loadFromDisk(int x, int z, long key) {
+        Path path = chunkPath(x, z);
+        if (!Files.exists(path)) {
+            ChunkData absent = new ChunkData(height, false, true);
+            chunkMap.put(key, absent);
+            return absent;
+        }
+        ChunkData data = new ChunkData(height, true, true);
+        boolean legacy = isLegacyChunk(x, z);
+        int flags = legacy ? locationTable[legacyIndex(x, z)] : ((1 << height) - 1);
+        try (InputStream raw = Files.newInputStream(path);
+             GZIPInputStream in = new GZIPInputStream(raw)) {
+            for (int y = 0; y < height; y++) {
+                if ((flags & (1 << y)) == 0) {
+                    continue;
+                }
+                byte[] mini = new byte[EMPTY_MINI_CHUNK_SIZE];
+                int read = 0;
+                while (read < mini.length) {
+                    int n = in.read(mini, read, mini.length - read);
+                    if (n < 0) {
+                        break;
+                    }
+                    read += n;
+                }
+                if (read < mini.length) {
+                    Console.warn("Empty corrupt chunk detected [" + x + "," + z + ",:" + y + "], recovering contents");
+                }
+                data.mini[y] = mini;
+            }
+        } catch (IOException e) {
+            Console.warn("Could not read chunk " + x + "," + z + ": " + e.getMessage());
+        }
+        chunkMap.put(key, data);
+        return data;
+    }
+
+    private ChunkData resolve(int cx, int cz) {
+        if (cache != null && cacheX == cx && cacheZ == cz) {
+            return cache;
+        }
+        long key = chunkKey(cx, cz);
+        ChunkData data = chunkMap.get(key);
+        if (data == null) {
+            data = loadFromDisk(cx, cz, key);
+        }
+        cache = data;
+        cacheX = cx;
+        cacheZ = cz;
+        return data;
+    }
+
     public synchronized void loadChunk(int x, int z) {
-        int index = getIndex(x, z);
-        if (index < 0 || index >= locationTable.length || loaded[index]) {
+        resolve(x, z);
+    }
+
+    /** True when the chunk is loaded, generated in memory or present on disk. */
+    public synchronized boolean chunkExists(int x, int z) {
+        return resolve(x, z).present;
+    }
+
+    public synchronized boolean isChunkLoaded(int x, int z) {
+        ChunkData data = chunkMap.get(chunkKey(x, z));
+        return data != null && data.present;
+    }
+
+    public synchronized boolean isChunkPopulated(int x, int z) {
+        ChunkData data = resolve(x, z);
+        return !data.present || data.populated;
+    }
+
+    /** Starts on-demand generation of a missing chunk: present, but features not yet applied. */
+    public synchronized void beginChunkGeneration(int x, int z) {
+        long key = chunkKey(x, z);
+        ChunkData existing = chunkMap.get(key);
+        if (existing != null && existing.present) {
             return;
         }
-        chunks[index] = new byte[height][];
-        dirty[index] = new boolean[height];
-        int flags = locationTable[index];
-        Path path = chunkPath(x, z);
-        if (Files.exists(path)) {
-            try (InputStream raw = Files.newInputStream(path);
-                 GZIPInputStream in = new GZIPInputStream(raw)) {
-                for (int y = 0; y < height; y++) {
-                    if ((flags & (1 << y)) != 0) {
-                        byte[] mini = new byte[EMPTY_MINI_CHUNK_SIZE];
-                        int read = 0;
-                        while (read < mini.length) {
-                            int n = in.read(mini, read, mini.length - read);
-                            if (n < 0) {
-                                break;
-                            }
-                            read += n;
-                        }
-                        if (read < mini.length) {
-                            Console.warn("Empty corrupt chunk detected [" + x + "," + z + ",:" + y + "], recovering contents");
-                        }
-                        chunks[index][y] = mini;
-                    }
-                }
-            } catch (IOException e) {
-                Console.warn("Could not read chunk " + x + "," + z + ": " + e.getMessage());
+        chunkMap.put(key, new ChunkData(height, true, false));
+        if (isLegacyChunk(x, z)) {
+            locationTable[legacyIndex(x, z)] = 0;
+        }
+        invalidateCache(x, z);
+    }
+
+    public synchronized void markPopulated(int x, int z) {
+        ChunkData data = resolve(x, z);
+        if (data.present) {
+            data.populated = true;
+        }
+    }
+
+    /** Marks every present section of a generated chunk as needing a write. */
+    public synchronized void markGeneratedDirty(int x, int z) {
+        ChunkData data = resolve(x, z);
+        if (!data.present) {
+            return;
+        }
+        for (int y = 0; y < height; y++) {
+            if (data.mini[y] != null) {
+                data.dirty[y] = true;
             }
         }
-        loaded[index] = true;
     }
 
     public synchronized byte[] getMiniChunk(int x, int z, int y) {
-        loadChunk(x, z);
-        int index = getIndex(x, z);
-        if (index < 0 || index >= chunks.length || chunks[index] == null || y < 0 || y >= height) {
+        if (y < 0 || y >= height) {
             return new byte[EMPTY_MINI_CHUNK_SIZE];
         }
-        byte[] mini = chunks[index][y];
-        return mini == null ? new byte[EMPTY_MINI_CHUNK_SIZE] : mini;
+        ChunkData data = resolve(x, z);
+        if (!data.present || data.mini[y] == null) {
+            return new byte[EMPTY_MINI_CHUNK_SIZE];
+        }
+        return data.mini[y];
     }
 
     public synchronized boolean setMiniChunk(int x, int z, int y, byte[] data) {
-        if (data.length != EMPTY_MINI_CHUNK_SIZE) {
+        if (data.length != EMPTY_MINI_CHUNK_SIZE || y < 0 || y >= height) {
             return false;
         }
-        loadChunk(x, z);
-        int index = getIndex(x, z);
-        if (index < 0 || index >= chunks.length) {
-            return false;
+        long key = chunkKey(x, z);
+        ChunkData chunk = chunkMap.get(key);
+        if (chunk == null || !chunk.present) {
+            chunk = new ChunkData(height, true, true);
+            chunkMap.put(key, chunk);
+            invalidateCache(x, z);
         }
-        chunks[index][y] = data;
-        dirty[index][y] = true;
-        locationTable[index] |= 1 << y;
+        chunk.mini[y] = data;
+        chunk.dirty[y] = true;
+        if (isLegacyChunk(x, z)) {
+            locationTable[legacyIndex(x, z)] |= 1 << y;
+        }
         return true;
     }
 
@@ -189,21 +304,16 @@ public class PmfLevel {
      * The random block tick calls this 5120 times per tick, so it must not create garbage.
      */
     public synchronized int getBlockPacked(int x, int y, int z) {
-        if (x < 0 || x > 255 || z < 0 || z > 255) {
-            return 95 << 8; // INVISIBLE_BEDROCK
-        }
         if (y < 0 || y > 127) {
             return 0;
         }
         int cx = x >> 4;
         int cz = z >> 4;
-        int cy = y >> 4;
-        loadChunk(cx, cz);
-        int index = getIndex(cx, cz);
-        if (index < 0 || index >= chunks.length || chunks[index] == null) {
+        ChunkData data = resolve(cx, cz);
+        if (!data.present) {
             return 0;
         }
-        byte[] mini = chunks[index][cy];
+        byte[] mini = data.mini[y >> 4];
         if (mini == null) {
             return 0;
         }
@@ -217,56 +327,58 @@ public class PmfLevel {
         return (b << 8) | m;
     }
 
+    private ChunkData chunkForWrite(int x, int z) {
+        long key = chunkKey(x, z);
+        ChunkData data = chunkMap.get(key);
+        if (data == null || !data.present) {
+            data = new ChunkData(height, true, true);
+            chunkMap.put(key, data);
+            invalidateCache(x, z);
+        }
+        return data;
+    }
+
     public synchronized boolean setBlock(int x, int y, int z, int block, int meta) {
-        if (x < 0 || x > 255 || z < 0 || z > 255 || y < 0 || y > 127) {
+        if (y < 0 || y > 127) {
             return false;
         }
-        int cx = x >> 4;
-        int cz = z >> 4;
+        ChunkData data = chunkForWrite(x >> 4, z >> 4);
         int cy = y >> 4;
-        loadChunk(cx, cz);
-        int index = getIndex(cx, cz);
-        if (index < 0 || index >= chunks.length) {
-            return false;
-        }
-        if (chunks[index][cy] == null) {
-            chunks[index][cy] = new byte[EMPTY_MINI_CHUNK_SIZE];
-            locationTable[index] |= 1 << cy;
+        if (data.mini[cy] == null) {
+            data.mini[cy] = new byte[EMPTY_MINI_CHUNK_SIZE];
+            if (isLegacyChunk(x >> 4, z >> 4)) {
+                locationTable[legacyIndex(x >> 4, z >> 4)] |= 1 << cy;
+            }
         }
         int ax = x & 0xF;
         int ay = y & 0xF;
         int az = z & 0xF;
         int bi = ay + (ax << 5) + (az << 9);
         int mi = (ay >> 1) + 16 + (ax << 5) + (az << 9);
-        int oldB = chunks[index][cy][bi] & 0xFF;
-        int oldM = chunks[index][cy][mi] & 0xFF;
+        int oldB = data.mini[cy][bi] & 0xFF;
+        int oldM = data.mini[cy][mi] & 0xFF;
         int newM = (y & 1) != 0 ? ((meta << 4) | (oldM & 0xF)) : ((oldM & 0xF0) | meta);
         if (oldB == (block & 0xFF) && oldM == newM) {
             return false;
         }
-        chunks[index][cy][bi] = (byte) block;
-        chunks[index][cy][mi] = (byte) newM;
-        dirty[index][cy] = true;
+        data.mini[cy][bi] = (byte) block;
+        data.mini[cy][mi] = (byte) newM;
+        data.dirty[cy] = true;
         return true;
     }
 
     /** Port of PMFLevel::getBlockID(). */
     public synchronized int getBlockId(int x, int y, int z) {
-        if (x < 0 || x > 255 || z < 0 || z > 255) {
-            return 95; // INVISIBLE_BEDROCK
-        }
         if (y < 0 || y > 127) {
             return 0;
         }
         int cx = x >> 4;
         int cz = z >> 4;
-        int cy = y >> 4;
-        loadChunk(cx, cz);
-        int index = getIndex(cx, cz);
-        if (index < 0 || index >= chunks.length || chunks[index] == null) {
+        ChunkData data = resolve(cx, cz);
+        if (!data.present) {
             return 0;
         }
-        byte[] mini = chunks[index][cy];
+        byte[] mini = data.mini[y >> 4];
         if (mini == null) {
             return 0;
         }
@@ -275,50 +387,48 @@ public class PmfLevel {
 
     /** Port of PMFLevel::setBlockID(): changes only the block id, metadata is kept. */
     public synchronized boolean setBlockId(int x, int y, int z, int block) {
-        if (x < 0 || x > 255 || z < 0 || z > 255 || y < 0 || y > 127) {
+        if (y < 0 || y > 127) {
             return false;
         }
-        int cx = x >> 4;
-        int cz = z >> 4;
+        ChunkData data = chunkForWrite(x >> 4, z >> 4);
         int cy = y >> 4;
-        loadChunk(cx, cz);
-        int index = getIndex(cx, cz);
-        if (index < 0 || index >= chunks.length) {
-            return false;
+        if (data.mini[cy] == null) {
+            data.mini[cy] = new byte[EMPTY_MINI_CHUNK_SIZE];
+            if (isLegacyChunk(x >> 4, z >> 4)) {
+                locationTable[legacyIndex(x >> 4, z >> 4)] |= 1 << cy;
+            }
         }
-        if (chunks[index][cy] == null) {
-            chunks[index][cy] = new byte[EMPTY_MINI_CHUNK_SIZE];
-            locationTable[index] |= 1 << cy;
-        }
-        int ax = x & 0xF;
-        int ay = y & 0xF;
-        int az = z & 0xF;
-        int bi = ay + (ax << 5) + (az << 9);
+        int bi = (y & 0xF) + ((x & 0xF) << 5) + ((z & 0xF) << 9);
         byte value = (byte) block;
-        if (chunks[index][cy][bi] == value) {
+        if (data.mini[cy][bi] == value) {
             return false;
         }
-        chunks[index][cy][bi] = value;
-        dirty[index][cy] = true;
+        data.mini[cy][bi] = value;
+        data.dirty[cy] = true;
         return true;
     }
 
     public synchronized byte[] getOrderedChunk(int chunkX, int chunkZ, int yndex) {
-        Map<Integer, byte[]> raw = new TreeMap<>();
-        for (int y = 0; y < 8; y++) {
-            if ((yndex & (1 << y)) > 0) {
-                raw.put(y, getMiniChunk(chunkX, chunkZ, y));
+        ChunkData data = resolve(chunkX, chunkZ);
+        byte[][] frames = new byte[height][];
+        int count = 0;
+        for (int y = 0; y < height; y++) {
+            if ((yndex & (1 << y)) != 0) {
+                byte[] mini = (data.present && data.mini[y] != null) ? data.mini[y] : ZERO_MINI;
+                frames[count++] = mini;
             }
         }
-        int count = raw.size();
-        ByteArrayOutputStream out = new ByteArrayOutputStream(256 * (1 + 24 * count));
+        byte[] out = new byte[256 * (1 + 24 * count)];
+        int pos = 0;
         for (int j = 0; j < 256; j++) {
-            out.write(yndex);
-            for (byte[] mini : raw.values()) {
-                out.write(mini, j << 5, 24);
+            out[pos++] = (byte) yndex;
+            int offset = j << 5;
+            for (int k = 0; k < count; k++) {
+                System.arraycopy(frames[k], offset, out, pos, 24);
+                pos += 24;
             }
         }
-        return out.toByteArray();
+        return out;
     }
 
     public int getTime() {
@@ -335,30 +445,63 @@ public class PmfLevel {
 
     public synchronized void saveAll() {
         try {
-            for (int index = 0; index < locationTable.length; index++) {
-                if (!loaded[index] || chunks[index] == null || !anyDirty(dirty[index])) {
+            for (Map.Entry<Long, ChunkData> entry : chunkMap.entrySet()) {
+                ChunkData data = entry.getValue();
+                if (!data.present || !anyDirty(data.dirty)) {
                     continue;
                 }
-                int x = index & 0xF;
-                int z = index >> 4;
-                int bitmap = 0;
-                ByteArrayOutputStream raw = new ByteArrayOutputStream();
-                for (int y = 0; y < height; y++) {
-                    if (chunks[index][y] != null) {
-                        raw.write(chunks[index][y]);
-                        bitmap |= 1 << y;
-                    }
-                }
-                try (OutputStream os = Files.newOutputStream(chunkPath(x, z));
-                     GZIPOutputStream gz = new GZIPOutputStream(os)) {
-                    gz.write(raw.toByteArray());
-                }
-                locationTable[index] = bitmap;
-                java.util.Arrays.fill(dirty[index], false);
+                long key = entry.getKey();
+                int x = (int) (key >> 32);
+                int z = (int) key;
+                saveChunk(x, z, data);
+                Arrays.fill(data.dirty, false);
             }
             writeHeaderAndLocationTable();
         } catch (IOException e) {
             Console.warn("Failed to save level \"" + name + "\": " + e.getMessage());
+        }
+    }
+
+    private void saveChunk(int x, int z, ChunkData data) throws IOException {
+        boolean legacy = isLegacyChunk(x, z);
+        int bitmap = 0;
+        ByteArrayOutputStream raw = new ByteArrayOutputStream();
+        for (int y = 0; y < height; y++) {
+            byte[] mini = data.mini[y];
+            if (legacy) {
+                if (mini != null) {
+                    raw.write(mini);
+                    bitmap |= 1 << y;
+                }
+            } else {
+                raw.write(mini != null ? mini : ZERO_MINI);
+            }
+        }
+        try (OutputStream os = Files.newOutputStream(chunkPath(x, z));
+             GZIPOutputStream gz = new GZIPOutputStream(os)) {
+            gz.write(raw.toByteArray());
+        }
+        if (legacy) {
+            locationTable[legacyIndex(x, z)] = bitmap;
+        }
+    }
+
+    /** Drops clean chunks that are not in {@code keep}; called after {@link #saveAll()}. */
+    public synchronized void unloadCleanChunks(Set<Long> keep) {
+        java.util.Iterator<Map.Entry<Long, ChunkData>> it = chunkMap.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<Long, ChunkData> entry = it.next();
+            if (keep.contains(entry.getKey())) {
+                continue;
+            }
+            ChunkData data = entry.getValue();
+            if (data.present && anyDirty(data.dirty)) {
+                continue;
+            }
+            it.remove();
+            if (cache == data) {
+                cache = null;
+            }
         }
     }
 

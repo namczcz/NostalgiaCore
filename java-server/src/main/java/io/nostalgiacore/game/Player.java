@@ -1278,6 +1278,10 @@ public class Player {
         entity.pitch = packet.pitch;
         entity.headYaw = packet.bodyYaw;
         entity.updateAABB();
+        if (level.isInfinite()) {
+            // Make sure the chunk the player just entered exists before physics reads it.
+            level.ensureChunkPopulated(((int) Math.floor(nx)) >> 4, ((int) Math.floor(nz)) >> 4);
+        }
     }
 
     private void handleEquipment(Packets.PlayerEquipmentPacket packet) {
@@ -1465,6 +1469,9 @@ public class Player {
         dataPacket(move);
 
         if (terrain) {
+            if (level.isInfinite()) {
+                level.ensureChunkPopulated(((int) Math.floor(x)) >> 4, ((int) Math.floor(z)) >> 4);
+            }
             orderChunks();
             getNextChunk();
         }
@@ -1476,17 +1483,45 @@ public class Player {
         if (entity == null || !connected) {
             return;
         }
-        int cx = ((int) entity.x) >> 4;
-        int cz = ((int) entity.z) >> 4;
+        int cx = ((int) Math.floor(entity.x)) >> 4;
+        int cz = ((int) Math.floor(entity.z)) >> 4;
         chunksOrder.clear();
         chunkDist.clear();
         lastOrderX = cx;
         lastOrderZ = cz;
-        for (int x = 0; x < 16; x++) {
-            for (int z = 0; z < 16; z++) {
-                double dist = Math.sqrt((x - cx) * (double) (x - cx) + (z - cz) * (double) (z - cz));
-                for (int y = 0; y < 8; y++) {
-                    String key = x + ":" + y + ":" + z;
+        if (level.isInfinite()) {
+            // Stream chunks in a radius around the player; chunks that leave the radius are
+            // forgotten so they are sent again when the player comes back.
+            int radius = server.getProperties().getInt("infinite-world-radius", 4);
+            if (radius < 1) {
+                radius = 1;
+            } else if (radius > 15) {
+                radius = 15;
+            }
+            java.util.Iterator<String> it = chunksLoaded.iterator();
+            while (it.hasNext()) {
+                String[] parts = it.next().split(":");
+                int kx = Integer.parseInt(parts[0]);
+                int kz = Integer.parseInt(parts[1]);
+                if (Math.abs(kx - cx) > radius || Math.abs(kz - cz) > radius) {
+                    it.remove();
+                }
+            }
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    String key = (cx + dx) + ":" + (cz + dz);
+                    if (!chunksLoaded.contains(key)) {
+                        chunksOrder.add(key);
+                        chunkDist.put(key, Math.sqrt(dx * (double) dx + dz * (double) dz));
+                    }
+                }
+            }
+        } else {
+            // Legacy finite world: the whole 16x16 chunk grid is sent once.
+            for (int x = 0; x < 16; x++) {
+                for (int z = 0; z < 16; z++) {
+                    double dist = Math.sqrt((x - cx) * (double) (x - cx) + (z - cz) * (double) (z - cz));
+                    String key = x + ":" + z;
                     if (!chunksLoaded.contains(key)) {
                         chunksOrder.add(key);
                         chunkDist.put(key, dist);
@@ -1500,6 +1535,11 @@ public class Player {
     public void getNextChunk() {
         if (!connected || entity == null) {
             return;
+        }
+        int currentChunkX = ((int) Math.floor(entity.x)) >> 4;
+        int currentChunkZ = ((int) Math.floor(entity.z)) >> 4;
+        if (lastOrderX != currentChunkX || lastOrderZ != currentChunkZ) {
+            orderChunks();
         }
         if (!chunkCount.isEmpty()) {
             boolean waiting = false;
@@ -1542,20 +1582,11 @@ public class Player {
         chunksLoaded.add(key);
         String[] parts = key.split(":");
         int chunkX = Integer.parseInt(parts[0]);
-        int chunkY = Integer.parseInt(parts[1]);
-        int chunkZ = Integer.parseInt(parts[2]);
-        int yndex = 1 << chunkY;
+        int chunkZ = Integer.parseInt(parts[1]);
+        int yndex = 0xFF;
 
-        for (int y = 0; y < 8; y++) {
-            String k = chunkX + ":" + y + ":" + chunkZ;
-            if (chunksOrder.remove(k)) {
-                chunkDist.remove(k);
-                chunksLoaded.add(k);
-                yndex |= 1 << y;
-            }
-        }
-
-        level.pmf.loadChunk(chunkX, chunkZ);
+        // Infinite worlds: generate (and populate) the chunk on demand before sending it.
+        level.ensureChunkPopulated(chunkX, chunkZ);
         Packets.ChunkDataPacket chunk = new Packets.ChunkDataPacket();
         chunk.chunkX = chunkX;
         chunk.chunkZ = chunkZ;
@@ -1568,9 +1599,6 @@ public class Player {
         chunkCount.addAll(counts);
         lastChunk = new int[]{chunkX, chunkZ};
 
-        if (lastOrderX != (((int) entity.x) >> 4) || lastOrderZ != (((int) entity.z) >> 4)) {
-            orderChunks();
-        }
         server.schedule(MAX_CHUNK_RATE, () -> {
             if (connected) {
                 getNextChunk();

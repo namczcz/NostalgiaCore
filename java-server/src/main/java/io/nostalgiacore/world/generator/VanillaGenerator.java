@@ -45,7 +45,7 @@ public class VanillaGenerator implements LevelGenerator {
 
     private BiomeSource biomeSource;
 
-    private final Map<Integer, int[]> heightMap = new HashMap<>();
+    private final Map<Long, int[]> heightMap = new HashMap<>();
 
     public VanillaGenerator() {
     }
@@ -175,30 +175,40 @@ public class VanillaGenerator implements LevelGenerator {
     }
 
     public void setHeightValue(int x, int z, int hv) {
-        if (x > 255 || x < 0 || z > 255 || z < 0) {
-            return;
-        }
         int cX = x >> 4;
         int cZ = z >> 4;
         int bX = x & 0xF;
         int bZ = z & 0xF;
-        int[] map = heightMap.computeIfAbsent(cX + (cZ * 16), k -> new int[256]);
-        map[bX + (bZ * 16)] = hv;
+        int[] map = heightMap.computeIfAbsent(PmfLevel.chunkKey(cX, cZ), k -> new int[256]);
+        map[bX + (bZ << 4)] = hv;
     }
 
     public int getHeightValue(int x, int z) {
-        if (x > 255 || x < 0 || z > 255 || z < 0) {
-            return 0;
-        }
         int cX = x >> 4;
         int cZ = z >> 4;
         int bX = x & 0xF;
         int bZ = z & 0xF;
-        int[] map = heightMap.get(cX + (cZ * 16));
+        int[] map = heightMap.get(PmfLevel.chunkKey(cX, cZ));
         if (map == null) {
-            return 0;
+            // Chunk was generated earlier (or loaded from disk) and its heightmap is not in
+            // memory anymore: rebuild it from the world so features in neighbouring chunks
+            // still place trees at the right height.
+            map = new int[256];
+            for (int bx = 0; bx < 16; bx++) {
+                for (int bz = 0; bz < 16; bz++) {
+                    int h = 0;
+                    for (int y = 127; y >= 0; y--) {
+                        if (level != null && level.getBlockId((cX << 4) + bx, y, (cZ << 4) + bz) != 0) {
+                            h = y + 1;
+                            break;
+                        }
+                    }
+                    map[bx + (bz << 4)] = h;
+                }
+            }
+            heightMap.put(PmfLevel.chunkKey(cX, cZ), map);
         }
-        return map[bX + (bZ * 16)];
+        return map[bX + (bZ << 4)];
     }
 
     public void generateHeightmap(int x, int z, byte[][] chunkz) {
@@ -220,7 +230,7 @@ public class VanillaGenerator implements LevelGenerator {
                 }
             }
         }
-        heightMap.put(x + (z * 16), heightmapCPtr);
+        heightMap.put(PmfLevel.chunkKey(x, z), heightmapCPtr);
     }
 
     /** Decorate terrain with grass, water & other stuff. Uses ZXY placement format (as in PHP). */

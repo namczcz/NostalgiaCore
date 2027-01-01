@@ -130,6 +130,12 @@ public class TileNavigator {
     }
 
     public List<Integer> navigate(Level level, int fromX, int fromY, int fromZ, int toX, int toY, int toZ, double maxDist) {
+        // Path nodes pack x/z/y into 8 bits each, so the search space is limited to 0..255.
+        // Outside that range there is no path instead of a corrupted one.
+        if (fromX < 0 || fromX > 255 || fromZ < 0 || fromZ > 255 || fromY < 0 || fromY > 255
+                || toX < 0 || toX > 255 || toZ < 0 || toZ > 255 || toY < 0 || toY > 255) {
+            return null;
+        }
         int from = fromX << 16 | fromZ << 8 | fromY;
         int to = toX << 16 | toZ << 8 | toY;
 

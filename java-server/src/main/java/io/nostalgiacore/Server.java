@@ -78,6 +78,8 @@ public class Server {
         SERVER_DEFAULTS.put("auto-save", "on");
         SERVER_DEFAULTS.put("enable-mob-ai", "on");
         SERVER_DEFAULTS.put("abort-reading-after-N-packets", "100");
+        SERVER_DEFAULTS.put("infinite-world", "off");
+        SERVER_DEFAULTS.put("infinite-world-radius", "4");
 
         EXTRA_DEFAULTS.put("version", "5");
         EXTRA_DEFAULTS.put("enable-nether-reactor", "on");
